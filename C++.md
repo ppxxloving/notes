@@ -545,3 +545,4 @@ int v = *r;
 6. 错误码透传繁琐，`expected` 折中。
 7. `std::expected` 需 C++23（或 `tl::expected`）。
 8. 内部异常 + 边界错误码是常见混合策略。
+
