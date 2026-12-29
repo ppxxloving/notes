@@ -249,3 +249,299 @@ void shareIt(std::shared_ptr<Buffer> s) { /* 计数至少 2 */ }       // 共享
 7. `release()` 放弃控制，返回的裸指针须自己管理。
 8. `unique_ptr` 转移后原指针为空，再用即空指针解引用。
 9. `shared_ptr` 按值传参有计数开销，只读用 `const&`。
+
+## 五，虚函数与虚析构
+
+### 定义
+
+**虚函数**：用 `virtual` 声明的成员函数，允许派生类重写（override），调用时按对象实际类型动态分派（运行时多态）。
+
+```cpp
+class Base {
+public:
+    virtual void speak() { std::cout << "Base\n"; }
+};
+class Derived : public Base {
+public:
+    void speak() override { std::cout << "Derived\n"; }   // 重写
+};
+
+Base* p = new Derived();
+p->speak();   // 输出 "Derived"，按实际类型分派
+```
+
+**虚析构**：基类析构函数声明为 `virtual`，使通过基类指针 `delete` 派生对象时，能正确调用派生类析构再调用基类析构。
+
+```cpp
+class Base {
+public:
+    virtual ~Base() { std::cout << "~Base\n"; }
+};
+class Derived : public Base {
+public:
+    ~Derived() override { std::cout << "~Derived\n"; }
+};
+
+Base* p = new Derived();
+delete p;   // 输出 "~Derived" 再 "~Base"，正确
+```
+
+### 作用
+
+**虚函数**：
+- 实现运行时多态：基类指针/引用调用派生类重写版本。
+- 非虚函数静态绑定（按指针静态类型）；虚函数动态绑定（按对象实际类型）。
+
+**虚析构**：
+- 保证通过基类指针 `delete` 派生对象时，派生类析构被调用，资源不泄漏。
+- 非虚析构：`delete p` 只调用 `Base::~Base`，`Derived::~Derived` 不执行 → 派生资源泄漏，UB。
+
+### 用法
+
+#### 虚函数
+
+```cpp
+class Base {
+public:
+    virtual void f() { ... }            // 声明虚函数
+    virtual void g() = 0;               // 纯虚函数，抽象类（不能实例化）
+};
+
+class Derived : public Base {
+public:
+    void f() override { ... }           // 重写，推荐总写 override
+    void g() override { ... }
+};
+
+class Final : public Derived {
+public:
+    void f() final { ... }              // 禁止进一步重写
+};
+```
+
+| 写法 | 含义 |
+|---|---|
+| `virtual void f();` | 虚函数，派生可重写 |
+| `void f() override;` | 显式重写，编译器检查签名 |
+| `virtual void g() = 0;` | 纯虚函数，抽象类 |
+| `void f() final;` | 禁止重写 |
+| `class X final { };` | 禁止被继承 |
+
+#### 虚析构
+
+```cpp
+class Base {
+public:
+    virtual ~Base() = default;          // 多态基类：析构必须虚
+};
+
+class Derived : public Base {
+public:
+    ~Derived() override { /* 释放派生资源 */ }
+};
+```
+
+**何时必须虚析构**：
+- 类可能被当作基类，且可能通过基类指针 `delete` 派生对象 → 析构必须 `virtual`。
+- 多态基类（有虚函数）→ 析构几乎总要虚。
+- 不打算被继承（加 `final`）→ 析构不必虚。
+- 非多态类不要无脑加虚析构（引入 vptr 开销）。
+
+### 原理
+
+#### 虚函数：虚表（vtable）与虚表指针（vptr）
+
+- 含虚函数的类，每个对象有一个 **vptr**，指向该类的 **vtable**。
+- vtable 存放虚函数地址；派生类重写后，派生类 vtable 对应槽位指向派生版本。
+- 调用 `p->speak()` 时通过 vptr 查表，找到实际类型的函数 → 动态分派。
+- 代价：每个对象多一个指针（vptr），虚调用多一次间接寻址；每个类一张 vtable。
+
+```cpp
+// 概念示意（非真实内存布局）
+// Base 对象:    [vptr] → Base vtable:    [ &Base::speak ]
+// Derived 对象: [vptr] → Derived vtable: [ &Derived::speak ]
+```
+
+#### 虚析构：动态分派析构
+
+- 析构声明为 `virtual` 后，`delete p` 通过 vptr 查表调用**实际类型**的析构函数。
+- 派生类析构执行完自动调用基类析构（逆序）。
+- 非虚析构：`delete p` 按静态类型 `Base` 直接调用 `Base::~Base`，派生析构不执行。
+
+### 关键规则
+
+| 规则 | 说明 |
+|---|---|
+| 默认参数静态绑定 | 虚函数默认参数按静态类型取，与动态分派不一致，易踩坑 |
+| 构造函数不能虚 | 构造时对象类型尚未确定 |
+| 静态函数不能虚 | 没有 `this`，不属于对象 |
+| 析构可以是虚 | 多态基类必须虚 |
+| 派生未重写 | 沿用基类版本 |
+| 抽象类 | 含纯虚函数，不能实例化；析构仍要虚 |
+
+```cpp
+class Base {
+public:
+    virtual void f(int x = 1) { ... }
+};
+class Derived : public Base {
+public:
+    void f(int x = 2) override { ... }
+};
+Base* p = new Derived();
+p->f();   // ⚠️ 调用 Derived::f，但默认参数用 Base 的 1（静态绑定）
+```
+
+### 易错点
+
+1. 基类指针 `delete` 派生对象，基类析构非虚 → 派生析构不执行，UB/泄漏。
+2. 虚函数默认参数静态绑定，与动态分派不一致。
+3. 构造函数不能虚；静态函数不能虚。
+4. 重写忘写 `override` → 签名不匹配时悄悄变成新函数，加 `override` 可捕获。
+5. 非多态类别乱加虚析构（多 vptr 开销）。
+6. 析构默认 `noexcept`，不要在析构里抛异常。
+7. 抽象基类析构仍要虚，否则同样泄漏。
+8. 多态基类：虚函数 + 虚析构，缺一不可。
+
+## 六，异常与错误码返回
+
+### 定义
+
+**异常**：`throw` 抛出的对象，沿调用栈自动传播，直到被 `catch` 捕获；无法忽略，未捕获则 `std::terminate`。
+
+```cpp
+void f() { throw std::runtime_error("bad"); }
+
+try { f(); }
+catch (const std::runtime_error& e) { std::cerr << e.what(); }
+```
+
+**错误码**：函数通过返回值（或 out 参数）报告错误状态，调用方必须显式检查。
+
+```cpp
+int open_file(const char* path);   // 返回 0 成功，非 0 错误
+int err = open_file("a.txt");
+if (err != 0) { /* 处理 */ }
+```
+
+**`std::expected<T, E>`（C++23）**：返回值类型，要么是成功值 `T`，要么是错误值 `E`。
+
+```cpp
+std::expected<int, ParseError> parse(std::string_view s);
+auto r = parse(input);
+if (!r) return r.error();
+int v = *r;
+```
+
+### 作用
+
+**异常**：
+- 错误无法被忽略，自动沿调用栈传播。
+- 分离正常逻辑与错误处理，代码清晰。
+- 与 RAII 配合：栈展开自动析构局部对象，资源不泄漏。
+
+**错误码**：
+- 无异常开销，适合高频错误路径。
+- 可在禁用异常的环境（嵌入式、内核、部分游戏）使用。
+- 错误处理显式，控制流清晰，适合可预期、需局部处理的错误。
+
+**`std::expected`**：
+- 返回值携带错误信息，语义清晰。
+- 配合 `[[nodiscard]]` 强制检查，解决错误码易忽略。
+- 支持 monadic 链式操作，错误传播不必层层 `if`。
+
+### 用法
+
+#### 异常
+
+```cpp
+#include <stdexcept>
+
+void f() { throw std::runtime_error("bad"); }
+
+try {
+    f();
+} catch (const std::runtime_error& e) {  // 按 const 引用捕获
+    std::cerr << e.what();
+} catch (...) {                           // 兜底
+}
+```
+
+- 自定义异常继承 `std::exception`，重写 `what()`。
+- 按 `const` 引用捕获，避免拷贝和切片。
+- 析构函数不能抛异常（栈展开期间再抛 → `std::terminate`）。
+- C++11 起析构默认 `noexcept`。
+
+#### 错误码
+
+```cpp
+// C 风格
+int open_file(const char* path) {
+    if (!path) return -1;
+    return 0;
+}
+
+// C++17 std::error_code
+#include <system_error>
+std::error_code ec;
+auto n = std::filesystem::file_size(path, ec);
+if (ec) { /* 处理 ec.message() */ }
+
+// std::expected
+std::expected<int, ParseError> parse(std::string_view s);
+auto r = parse(input);
+if (!r) return r.error();
+int v = *r;
+```
+
+- `[[nodiscard]]` 强制检查返回值。
+- `errno` 是线程局部但易被后续调用覆盖。
+- 透传需每层 `if (err) return err;`。
+
+#### 选择建议
+
+| 场景 | 推荐 |
+|---|---|
+| 罕见、无法本地处理的错误（内存不足、文件不存在） | 异常 |
+| 高频、可预期、需局部处理的错误（网络超时、解析失败） | 错误码 / `expected` |
+| 禁用异常的环境 | 错误码 / `expected` |
+| 跨层传播、不想层层透传 | 异常 |
+| 需要携带丰富错误信息 | 异常对象 / `expected<T, E>` |
+| 性能敏感的热路径 | 错误码 / `expected` |
+| 与 C API 交互 | 错误码 |
+
+**混合策略**：内部用异常，边界层（C 接口、公共 API）转换为错误码；热点路径用 `expected` + `[[nodiscard]]`。
+
+### 原理
+
+#### 异常：栈展开（stack unwinding）
+
+- `throw` 后，运行时沿调用栈向上查找匹配的 `catch`。
+- 查找过程中，**已构造的局部对象按逆序析构**（RAII 保证资源释放）。
+- 找到 `catch` 后执行处理；找不到则调用 `std::terminate`。
+- 正常路径零成本（零成本异常模型）：无异常时不查表；抛出路径有栈展开开销。
+- 析构函数不能抛：栈展开期间再抛 → 两个异常同时存在 → `std::terminate`。
+
+#### 异常安全三保证
+
+1. **基本保证**：不泄漏资源，对象处于有效但未指定状态。
+2. **强保证**：操作失败时状态完全回滚，如同从未调用（copy-and-swap）。
+3. **不抛保证**：操作绝不抛异常（`noexcept`）。
+
+#### 错误码：返回值 + 显式检查
+
+- 无运行时机制，完全靠调用方检查。
+- 透传成本：每层都要判断并返回，错误信息可能丢失。
+- `std::error_code` = 错误码值 + 错误类别（`error_category`），可扩展自定义类别。
+- `std::expected<T, E>` 是 `variant<T, E>` 的语义化封装：要么 `T` 要么 `E`，支持 `and_then`/`map` 链式传播。
+
+### 要点
+
+1. 异常无法忽略，错误码易忽略（用 `[[nodiscard]]` 缓解）。
+2. 异常与 RAII 天然配合；错误码需手动清理路径。
+3. 析构不能抛异常。
+4. 按 `const` 引用捕获异常，避免切片。
+5. 异常在禁用异常环境不可用。
+6. 错误码透传繁琐，`expected` 折中。
+7. `std::expected` 需 C++23（或 `tl::expected`）。
+8. 内部异常 + 边界错误码是常见混合策略。
