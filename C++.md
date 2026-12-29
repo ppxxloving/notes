@@ -52,3 +52,18 @@
 | 引用的引用 | 折叠（`T& &` → `T&`） | — |
 | 能否指向成员/函数 | 可以（成员引用、函数引用） | 可以（成员指针、函数指针） |
 | 是否拥有资源 | 否（都是非拥有） | 否（裸指针非拥有） |
+## 三，delete关键字
+
+- `delete p;` → 运行时释放 new 的内存
+- `f() = delete;` → 编译期禁止调用该函数（C++11）
+
+```c++
+FileGuard(const FileGuard&) = delete;             // 禁止拷贝（避免双重释放）
+FileGuard& operator=(const FileGuard&) = delete;  
+
+int* p = new int(42);
+delete p;          // 释放 new 分配的内存
+delete[] arr;      // 释放 new[] 分配的数组
+```
+
+## 四，智能指针
