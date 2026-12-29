@@ -67,3 +67,185 @@ delete[] arr;      // 释放 new[] 分配的数组
 ```
 
 ## 四，智能指针
+
+### 定义
+
+用 RAII 封装裸指针的类模板，析构时自动释放所管理资源，避免手动 `delete` 导致的泄漏、重复释放、悬垂。
+
+```cpp
+#include <memory>
+std::unique_ptr<T>   // 独占所有权
+std::shared_ptr<T>   // 共享所有权（引用计数）
+std::weak_ptr<T>     // 观察者，不拥有
+```
+
+### 作用
+
+- 自动释放资源（构造接管、析构释放）
+- 明确所有权语义：独占 / 共享 / 观察
+- 异常安全：栈展开时析构必执行，不泄漏
+
+### 用法
+
+#### `unique_ptr`：独占
+
+```cpp
+auto u = std::make_unique<A>(arg);   // 创建，唯一拥有
+u->method();                          // 像指针用
+auto u2 = std::move(u);               // 转移，u 变空（不可拷贝）
+u2.reset();                           // 释放并置空
+A* raw = u2.get();                    // 取裸指针（非拥有，勿 delete）
+```
+
+#### `shared_ptr`：共享
+
+```cpp
+auto s = std::make_shared<A>(arg);   // 创建，计数 = 1
+auto s2 = s;                          // 拷贝，计数 +1
+s.use_count();                        // 查看计数
+// 最后一个销毁时对象释放
+```
+
+#### `weak_ptr`：观察
+
+```cpp
+std::weak_ptr<A> w = s;               // 观察，不增加强计数
+if (auto sp = w.lock()) {             // 升级并判活
+    sp->method();
+} else {
+    // 对象已销毁
+}
+w.expired();                          // 是否已销毁
+```
+
+#### 传参选择
+
+| 方式 | 语义 |
+|---|---|
+| `unique_ptr<T>` 按值 | 转移所有权 |
+| `const unique_ptr<T>&` | 只读借用 |
+| `shared_ptr<T>` 按值 | 共享，计数 +1 |
+| `const shared_ptr<T>&` | 只读借用，不改计数 |
+| `T*` / `T&` | 非拥有观察 |
+
+### 控制对象：实例
+
+#### 被控制的对象
+
+```cpp
+#include <memory>
+#include <iostream>
+
+class Buffer {
+public:
+    explicit Buffer(size_t n) : n_(n), data_(new int[n]()) {
+        std::cout << "Buffer(" << n_ << ") 构造\n";
+    }
+    ~Buffer() {
+        std::cout << "Buffer(" << n_ << ") 析构，释放内存\n";
+        delete[] data_;
+    }
+    void set(size_t i, int v) { data_[i] = v; }
+    int get(size_t i) const { return data_[i]; }
+    size_t size() const { return n_; }
+
+private:
+    size_t n_;
+    int* data_;
+};
+```
+
+- 对象自己管理堆内存，析构里 `delete[]`。
+- 智能指针控制的是"什么时候调用析构"，不是对象行为。
+
+#### `unique_ptr`：独占控制
+
+```cpp
+void demo_unique() {
+    auto u = std::make_unique<Buffer>(4);   // 构造，u 唯一拥有
+    u->set(0, 42);
+
+    auto u2 = std::move(u);                 // 转移所有权，u 变空
+    // u2 离开作用域 → Buffer 析构
+}
+```
+
+**控制点**：转移后原指针为空；唯一拥有者析构即释放。
+
+#### `shared_ptr`：共享控制
+
+```cpp
+void demo_shared() {
+    auto s1 = std::make_shared<Buffer>(4);  // 计数 = 1
+    {
+        auto s2 = s1;                       // 计数 = 2
+        s2->set(1, 7);
+    }                                       // s2 析构，计数回到 1，对象不析构
+    // s1 析构 → 计数归零 → Buffer 析构
+}
+```
+
+**控制点**：拷贝只增计数；最后一个销毁才析构。
+
+#### `weak_ptr`：观察控制
+
+```cpp
+void demo_weak() {
+    std::weak_ptr<Buffer> w;
+    {
+        auto s = std::make_shared<Buffer>(4);  // 计数 = 1
+        w = s;                                  // 观察，不增加强计数
+        if (auto sp = w.lock()) {               // 升级成功
+            sp->set(2, 99);
+        }
+    }                                           // s 析构 → Buffer 析构
+
+    w.expired();                                // true
+    w.lock();                                   // 返回空 shared_ptr
+}
+```
+
+**控制点**：不延长对象寿命；`lock()` 判活，返回空即已销毁。
+
+#### `weak_ptr` 打破循环引用
+
+```cpp
+struct Parent;
+struct Child {
+    std::weak_ptr<Parent> parent;   // ✅ 弱引用，不增加计数
+    ~Child() { std::cout << "Child 析构\n"; }
+};
+struct Parent {
+    std::shared_ptr<Child> child;
+    ~Parent() { std::cout << "Parent 析构\n"; }
+};
+
+void demo_cycle() {
+    auto p = std::make_shared<Parent>();
+    auto c = std::make_shared<Child>();
+    p->child = c;
+    c->parent = p;
+}   // p 销毁 → Parent 析构 → Child 析构
+```
+
+若 `Child::parent` 也用 `shared_ptr`，两者计数永不归零 → 泄漏。
+
+#### 函数边界的控制
+
+```cpp
+void takeOwnership(std::unique_ptr<Buffer> p) { p->set(0, 1); }  // 交出所有权
+void borrow(const std::unique_ptr<Buffer>& p) { /* 只读 */ }      // 借用
+void shareIt(std::shared_ptr<Buffer> s) { /* 计数至少 2 */ }       // 共享
+```
+
+### 要点
+
+1. 默认 `unique_ptr`，需共享才 `shared_ptr`。
+2. 用 `make_unique` / `make_shared`，不用裸 `new`。
+3. 不要用同一裸指针构造多个 `shared_ptr`（多个控制块 → 双重释放）。
+4. 循环引用用 `weak_ptr` 打断。
+5. `weak_ptr::lock()` 后必须判空。
+6. `get()` 返回裸指针不拥有对象，智能指针销毁后即悬垂。
+7. `release()` 放弃控制，返回的裸指针须自己管理。
+8. `unique_ptr` 转移后原指针为空，再用即空指针解引用。
+9. `shared_ptr` 按值传参有计数开销，只读用 `const&`。
